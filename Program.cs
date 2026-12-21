@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
 using System.Net.Http;
@@ -37,6 +38,12 @@ public class Settings
     public uint ActiveAccountId { get; set; }
     public bool AutoSync { get; set; } = true;
     public string AccentHex { get; set; } = "";
+    // AFK-оверлей: значения по умолчанию повторяют прежнее поведение пасхалки.
+    public bool AfkEnabled { get; set; } = true;
+    public int AfkDelaySec { get; set; } = 30;
+    public bool AfkHeroes { get; set; } = true;
+    public bool AfkNickname { get; set; } = true;
+    public bool AfkWinrate { get; set; } = true;
     public string Username { get; set; } = "";
     public string PersonaName { get; set; } = "";
     public string TokenEnc { get; set; } = "";
@@ -109,7 +116,20 @@ static class Native
     [DllImport("user32.dll")] public static extern bool ReleaseCapture();
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+
+    /// Миллисекунды с последнего ввода (мышь/клавиатура) в системе.
+    public static long IdleMs()
+    {
+        var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        if (!GetLastInputInfo(ref lii)) return 0;
+        return unchecked((uint)Environment.TickCount - lii.dwTime);
+    }
 
     public const int WM_NCLBUTTONDOWN = 0x00A1;
     public const int HTCAPTION = 2;
@@ -206,7 +226,7 @@ static class Net
     static HttpClient Create()
     {
         var c = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-        c.DefaultRequestHeaders.UserAgent.ParseAdd("DotaMmrTracker/2.4.5");
+        c.DefaultRequestHeaders.UserAgent.ParseAdd("DotaMmrTracker/2.4.6");
         return c;
     }
 }
@@ -314,9 +334,12 @@ static class HeroData
     const string HeroPrefix = "npc_dota_hero_";
     static readonly Dictionary<int, HeroInfo> Info = new();
     static readonly Dictionary<int, Image> Icons = new();
+    static readonly Dictionary<int, Image> MiniIcons = new();
     static readonly HashSet<int> Tried = new();
+    static readonly HashSet<int> MiniTried = new();
     static readonly SemaphoreSlim Gate = new(6);
     static string IconDir => Path.Combine(Storage.Dir, "icons");
+    static string MiniIconDir => Path.Combine(Storage.Dir, "icons-mini");
 
     public static bool Ready { get; private set; }
 
@@ -324,6 +347,9 @@ static class HeroData
         Info.TryGetValue(id, out var h) && h.Localized != "" ? h.Localized : Heroes.Name(id);
 
     public static Image? Icon(int id) => Icons.TryGetValue(id, out var i) ? i : null;
+
+    /// Квадратные мини-иконки (другой стиль) — только для падающего дождя.
+    public static Image? MiniIcon(int id) => MiniIcons.TryGetValue(id, out var i) ? i : null;
 
     public static async Task InitAsync()
     {
@@ -377,9 +403,33 @@ static class HeroData
         }));
     }
 
-    static async Task<Image?> LoadIconAsync(int id)
+    public static async Task LoadMiniIconsAsync(IEnumerable<int> ids, Action onLoaded)
     {
-        string path = Path.Combine(IconDir, id + ".png");
+        var todo = ids.Distinct().Where(id => !MiniIcons.ContainsKey(id) && MiniTried.Add(id)).ToList();
+        if (todo.Count == 0) return;
+        Directory.CreateDirectory(MiniIconDir);
+        await Task.WhenAll(todo.Select(async id =>
+        {
+            await Gate.WaitAsync();
+            try
+            {
+                var img = await LoadBitmapAsync(id, mini: true);
+                if (img != null)
+                {
+                    MiniIcons[id] = img;
+                    onLoaded();
+                }
+            }
+            catch { }
+            finally { Gate.Release(); }
+        }));
+    }
+
+    static Task<Image?> LoadIconAsync(int id) => LoadBitmapAsync(id, false);
+
+    static async Task<Image?> LoadBitmapAsync(int id, bool mini)
+    {
+        string path = Path.Combine(mini ? MiniIconDir : IconDir, id + ".png");
         byte[]? bytes = null;
         if (File.Exists(path))
         {
@@ -389,12 +439,18 @@ static class HeroData
         {
             string? slug = Slug(id);
             if (slug == null) return null;
-            string[] urls =
-            {
-                $"https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/heroes/{slug}.png",
-                $"https://cdn.akamai.steamstatic.com/apps/dota2/images/dota_react/heroes/{slug}.png",
-                $"https://cdn.cloudflare.steamstatic.com/apps/dota2/images/heroes/{slug}_lg.png"
-            };
+            string[] urls = mini
+                ? new[]
+                {
+                    $"https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/heroes/icons/{slug}.png",
+                    $"https://cdn.akamai.steamstatic.com/apps/dota2/images/dota_react/heroes/icons/{slug}.png"
+                }
+                : new[]
+                {
+                    $"https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/heroes/{slug}.png",
+                    $"https://cdn.akamai.steamstatic.com/apps/dota2/images/dota_react/heroes/{slug}.png",
+                    $"https://cdn.cloudflare.steamstatic.com/apps/dota2/images/heroes/{slug}_lg.png"
+                };
             bytes = null;
             foreach (var url in urls)
             {
@@ -1965,6 +2021,89 @@ static class Dialogs
         f.ShowDialog(owner);
         return result;
     }
+
+    /// Карточка с одним переключателем, без мелких пояснений.
+    static ToggleSwitch ToggleCard(Form f, int top, string title, bool value)
+    {
+        var card = new RoundedPanel { Bounds = new Rectangle(16, top, 388, 42), Radius = 10 };
+        card.Controls.Add(new Label
+        {
+            Text = title, Font = new Font("Segoe UI Semibold", 9.5F), ForeColor = Theme.Text,
+            AutoSize = false, Width = 288, Height = 20, Location = new Point(14, 11)
+        });
+        var sw = new ToggleSwitch();
+        sw.Location = new Point(388 - 14 - sw.Width, (42 - sw.Height) / 2);
+        sw.SetCheckedSilently(value);
+        card.Controls.Add(sw);
+        f.Controls.Add(card);
+        return sw;
+    }
+
+    /// Настройки AFK-оверлея. null — отмена, иначе изменённые настройки.
+    public static Settings? ConfigureAfk(IWin32Window owner, Settings current)
+    {
+        using var f = MakeForm("AFK-оверлей", 332);
+        var info = new Label
+        {
+            Left = 16, Top = 12, Width = 388, Height = 32,
+            ForeColor = Theme.Muted,
+            Text = "Когда окно в фокусе и вы ничего не трогаете, оно гаснет и идёт дождь из очков MMR."
+        };
+        f.Controls.Add(info);
+
+        var on = ToggleCard(f, 50, "Включить", current.AfkEnabled);
+        var heroes = ToggleCard(f, 96, "Герои в дожде", current.AfkHeroes);
+        var nickname = ToggleCard(f, 142, "Ник в центре", current.AfkNickname);
+        var winrate = ToggleCard(f, 188, "Адаптив к винрейту", current.AfkWinrate);
+
+        var delayCard = new RoundedPanel { Bounds = new Rectangle(16, 234, 388, 42), Radius = 10 };
+        delayCard.Controls.Add(new Label
+        {
+            Text = "Задержка появления", Font = new Font("Segoe UI Semibold", 9.5F), ForeColor = Theme.Text,
+            AutoSize = false, Width = 230, Height = 20, Location = new Point(14, 11)
+        });
+        var delay = new TextBox
+        {
+            Left = 268, Top = 8, Width = 62, Height = 26,
+            BackColor = Theme.Bg, ForeColor = Theme.Text,
+            BorderStyle = BorderStyle.FixedSingle, TextAlign = HorizontalAlignment.Center,
+            Text = current.AfkDelaySec.ToString()
+        };
+        delayCard.Controls.Add(delay);
+        delayCard.Controls.Add(new Label
+        {
+            Text = "сек", Left = 338, Top = 14, AutoSize = true, ForeColor = Theme.Muted
+        });
+        f.Controls.Add(delayCard);
+
+        var ok = new FancyButton { Text = "Сохранить", Left = 216, Top = 288, Width = 100, Height = 34, Primary = true };
+        var cancel = new FancyButton { Text = "Отмена", Left = 324, Top = 288, Width = 80, Height = 34, DialogResult = DialogResult.Cancel };
+        f.Controls.AddRange(new Control[] { ok, cancel });
+        f.AcceptButton = ok;
+        f.CancelButton = cancel;
+
+        ok.Click += (_, _) =>
+        {
+            if (!int.TryParse(delay.Text.Trim(), out int sec) || sec < 5 || sec > 3600)
+            {
+                MessageBox.Show(f, "Введите задержку от 5 до 3600 секунд (целое число).", "Задержка",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            f.DialogResult = DialogResult.OK;
+            f.Close();
+        };
+
+        if (f.ShowDialog(owner) != DialogResult.OK) return null;
+        return new Settings
+        {
+            AfkEnabled = on.Checked,
+            AfkDelaySec = int.Parse(delay.Text.Trim()),
+            AfkHeroes = heroes.Checked,
+            AfkNickname = nickname.Checked,
+            AfkWinrate = winrate.Checked
+        };
+    }
 }
 
 // ───────────────────────────── Вход в Steam: QR или логин/пароль ─────────────────────────────
@@ -2040,6 +2179,321 @@ sealed class QrLoginForm : Form
     }
 }
 
+// ───────────────────────────── Секретная пасхалка ─────────────────────────────
+
+/// Оверлей: дождь из "+25"/"-25" и всплывающая надпись.
+/// Запускается секретным кодом или при бездействии; поведение настраивается в «Параметрах».
+public sealed class EggOverlay : Control
+{
+    public enum Mode { Off, Konami, Idle, IdleOut }
+
+    sealed class Drop
+    {
+        public float X, Y, Speed, Size, Angle, Spin;
+        public bool Plus;
+        public int Value;
+        public int HeroId; // 0 — числовая капля, иначе иконка героя
+    }
+
+    static readonly string[] Phrases = { "GG WP", "EZ MMR", "ez" };
+    readonly Font[] fonts = Enumerable.Range(10, 8)
+        .Select(s => new Font("Segoe UI Semibold", s, FontStyle.Bold)).ToArray();
+    readonly Font bigFont = new("Segoe UI", 44f, FontStyle.Bold);
+    readonly Font measureFont = new("Segoe UI", 44f, FontStyle.Bold);
+    Font? fittedFont;
+    int fittedSize;
+    readonly StringFormat centerFmt = new()
+    {
+        Alignment = StringAlignment.Center,
+        LineAlignment = StringAlignment.Center,
+        FormatFlags = StringFormatFlags.NoWrap // ник всегда одной строкой
+    };
+    readonly SolidBrush plusBrush = new(Color.Empty), minusBrush = new(Color.Empty);
+    readonly WinTimer timer = new() { Interval = 16 };
+    readonly List<Drop> drops = new();
+    readonly Random rnd = new();
+    DateTime started;
+    bool running;
+    Mode mode = Mode.Off;
+    string nickname = "...";
+    float dim, dimTarget;
+    const float IdleDim = 0.55f;
+    bool moodDrops;                       // режим простоя: числа и перекос по истории
+    float plusBias = 0.5f;                // вероятность "+"
+    readonly List<int> deltas = new();    // размеры изменений MMR из последних 20 игр
+    readonly List<int> heroIds = new();   // герои из последних матчей (для иконок)
+
+    public bool ShowHeroes { get; set; } = true;
+    public bool ShowNickname { get; set; } = true;
+
+    public Mode CurrentMode => mode;
+
+    public EggOverlay()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                 ControlStyles.DoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+        // Без Dock: невидимый Controls.Add с Dock=Fill не получает размеры,
+        // поэтому границы задаёт MainForm явно (и обновляет при ресайзе).
+        BackColor = Color.Transparent; // только после SupportsTransparentBackColor
+        Visible = false;
+        timer.Tick += (_, _) => TickFrame();
+    }
+
+    public void SetNickname(string nick) => nickname = string.IsNullOrWhiteSpace(nick) ? "..." : nick;
+
+    /// Перекос дождя и набор чисел берутся из последних матчей.
+    public void SetMood(float plusProbability, IEnumerable<int> rankChanges)
+    {
+        plusBias = Math.Clamp(plusProbability, 0f, 1f);
+        deltas.Clear();
+        foreach (int v in rankChanges) if (v != 0) deltas.Add(Math.Abs(v));
+    }
+
+    /// Герои из истории: загружаем их иконки заранее, чтобы дождь не был пустым.
+    public void SetHeroes(IEnumerable<int> ids)
+    {
+        heroIds.Clear();
+        heroIds.AddRange(ids.Distinct());
+        if (heroIds.Count == 0) return;
+        var pick = heroIds.OrderBy(_ => rnd.Next()).Take(30).ToList();
+        _ = HeroData.LoadMiniIconsAsync(pick, () => { });
+    }
+
+    // Konami: короткий всплеск на 5 секунд, без затемнения.
+    public void Play()
+    {
+        if (mode == Mode.Konami) return;
+        Start(Mode.Konami);
+    }
+
+    // Простой: плавно гасим окно, дождь идёт постоянно, в центре ник.
+    public void PlayIdle(string nick)
+    {
+        if (!string.IsNullOrWhiteSpace(nick)) nickname = nick;
+        if (mode is Mode.Idle or Mode.IdleOut) return;
+        Start(Mode.Idle);
+    }
+
+    public void StopIdle()
+    {
+        if (mode == Mode.Idle) { mode = Mode.IdleOut; dimTarget = 0f; }
+    }
+
+    void Start(Mode m)
+    {
+        drops.Clear();
+        int n = Math.Clamp(Width / 14, 40, 100);
+        for (int i = 0; i < n; i++) drops.Add(NewDrop());
+        mode = m;
+        moodDrops = m == Mode.Idle;
+        running = true;
+        started = DateTime.Now;
+        dimTarget = m == Mode.Idle ? IdleDim : 0f;
+        Visible = true;
+        BringToFront();
+        timer.Start();
+    }
+
+    void Finish()
+    {
+        timer.Stop();
+        running = false;
+        mode = Mode.Off;
+        dim = 0f;
+        Visible = false;
+        drops.Clear();
+    }
+
+    void Roll(Drop d)
+    {
+        d.HeroId = 0;
+        if (moodDrops && ShowHeroes && heroIds.Count > 0 && rnd.NextDouble() < 0.3)
+        {
+            int id = heroIds[rnd.Next(heroIds.Count)];
+            if (HeroData.MiniIcon(id) != null)
+            {
+                d.HeroId = id;
+                d.Plus = false;
+                return;
+            }
+        }
+        d.Plus = moodDrops ? rnd.NextDouble() < plusBias : rnd.Next(2) == 0;
+        d.Value = moodDrops && deltas.Count > 0 ? deltas[rnd.Next(deltas.Count)] : 25;
+    }
+
+    Drop NewDrop()
+    {
+        int w = Math.Max(120, Width);
+        int h = Math.Max(120, Height);
+        var d = new Drop
+        {
+            X = rnd.Next(-30, w + 30),
+            Y = rnd.Next(Math.Min(-h, -20), Math.Max(-h + 1, -19)),
+            Speed = 2.5f + (float)rnd.NextDouble() * 6f,
+            Size = 10f + (float)rnd.NextDouble() * 7f,
+            Angle = (float)(rnd.NextDouble() * 50 - 25),
+            Spin = (float)(rnd.NextDouble() * 2 - 1)
+        };
+        Roll(d);
+        return d;
+    }
+
+    void TickFrame()
+    {
+        double ms = (DateTime.Now - started).TotalMilliseconds;
+        // Затемнение плавное, возврат интерфейса — резкий.
+        dim += (dimTarget - dim) * (dimTarget < dim ? 0.28f : 0.06f);
+        if (Math.Abs(dimTarget - dim) < 0.01f) dim = dimTarget;
+
+        int h = Math.Max(120, Height);
+        foreach (var d in drops)
+        {
+            d.Y += d.Speed;
+            d.Angle += d.Spin;
+            if (d.Y > h + 40)
+            {
+                d.Y = rnd.Next(-60, -10);
+                d.X = rnd.Next(-30, Math.Max(1, Width + 30));
+                Roll(d);
+            }
+        }
+        Invalidate();
+
+        if (mode == Mode.Konami && ms > 5200) Finish();
+        else if (mode == Mode.IdleOut && dim <= 0f) Finish();
+    }
+
+    // Клики проходят насквозь: оверлей только рисует и ничего не перехватывает.
+    protected override void WndProc(ref Message m)
+    {
+        const int WM_NCHITTEST = 0x0084;
+        if (m.Msg == WM_NCHITTEST) { m.Result = new IntPtr(-1); return; }
+        base.WndProc(ref m);
+    }
+
+    /// Подбираем кегль так, чтобы ник влезал в плашку одной строкой.
+    Font FitFont(Graphics g, string text)
+    {
+        const float maxWidth = 560f;
+        float w = g.MeasureString(text, measureFont, PointF.Empty, centerFmt).Width;
+        float size = w > maxWidth ? Math.Max(16f, 44f * maxWidth / w) : 44f;
+        int key = (int)Math.Ceiling(size);
+        if (fittedFont == null || key != fittedSize)
+        {
+            fittedFont?.Dispose();
+            fittedFont = new Font("Segoe UI", key, FontStyle.Bold);
+            fittedSize = key;
+        }
+        return fittedFont;
+    }
+
+    void DrawCenter(Graphics g, Font font, string text, float alpha, float scale, bool solidBack = false)
+    {
+        // Плашка под ником непрозрачная, чтобы дождь не просвечивал сквозь текст.
+        using var shade = new SolidBrush(solidBack
+            ? Color.FromArgb((int)(255 * alpha), Theme.Bg.R, Theme.Bg.G, Theme.Bg.B)
+            : Color.FromArgb((int)(80 * alpha), 0, 0, 0));
+        using var white = new SolidBrush(Color.FromArgb((int)(245 * alpha), 255, 255, 255));
+        var backRect = new RectangleF(Width / 2f - 300, Height / 2f - 72, 600, 108);
+        using (var path = Gfx.Round(backRect, 18f)) g.FillPath(shade, path);
+        var st = g.Save();
+        g.TranslateTransform(Width / 2f, Height / 2f - 18);
+        g.ScaleTransform(scale, scale);
+        g.DrawString(text, font, white, new RectangleF(-300, -54, 600, 108), centerFmt);
+        g.Restore(st);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (!running) return;
+
+        var g = e.Graphics;
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+
+        double ms = (DateTime.Now - started).TotalMilliseconds;
+
+        if (dim > 0f)
+        {
+            using var shade = new SolidBrush(Color.FromArgb((int)(125 * dim), 0, 0, 0));
+            g.FillRectangle(shade, new Rectangle(0, 0, Width, Height));
+        }
+
+        bool idle = mode is Mode.Idle or Mode.IdleOut;
+        float alpha = idle
+            ? Math.Clamp(dim / IdleDim, 0f, 1f)
+            : ms < 3600 ? 1f : Math.Clamp(1f - (float)(ms - 3600) / 1600f, 0f, 1f);
+
+        using var imgAttrs = new ImageAttributes();
+        imgAttrs.SetColorMatrix(new ColorMatrix { Matrix33 = alpha });
+
+        foreach (var d in drops)
+        {
+            var st = g.Save();
+            g.TranslateTransform(d.X, d.Y);
+            g.RotateTransform(d.Angle);
+
+            if (d.HeroId != 0)
+            {
+                var img = HeroData.MiniIcon(d.HeroId);
+                if (img != null)
+                {
+                    int s = (int)(42f + d.Size);
+                    g.DrawImage(img, new Rectangle(-s / 2, -s / 2, s, s),
+                                0, 0, img.Width, img.Height, GraphicsUnit.Pixel, imgAttrs);
+                    g.Restore(st);
+                    continue;
+                }
+            }
+
+            int fi = Math.Clamp((int)d.Size - 10, 0, fonts.Length - 1);
+            var brush = d.Plus ? plusBrush : minusBrush;
+            brush.Color = d.Plus
+                ? Color.FromArgb((int)(205 * alpha), 90, 215, 140)
+                : Color.FromArgb((int)(215 * alpha), 255, 105, 105);
+            g.DrawString((d.Plus ? "+" : "-") + d.Value, fonts[fi], brush, 0f, 0f);
+            g.Restore(st);
+        }
+
+        if (idle)
+        {
+            if (alpha > 0f && ShowNickname)
+            {
+                DrawCenter(g, FitFont(g, nickname), nickname, alpha, 1f, solidBack: true);
+            }
+        }
+        else
+        {
+            float intro = Math.Clamp((float)ms / 450f, 0f, 1f);
+            float outro = ms < 3800 ? 1f : Math.Clamp((float)(5000 - ms) / 1200f, 0f, 1f);
+            float ca = Math.Min(intro, Math.Min(outro, alpha));
+            if (ca > 0f)
+            {
+                float scale = 0.55f + 0.45f * Gfx.EaseOutBack(intro);
+                DrawCenter(g, bigFont, Phrases[Math.Min(Phrases.Length - 1, (int)(ms / 1500))], ca, scale);
+            }
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            timer.Stop();
+            timer.Dispose();
+            foreach (var f in fonts) f.Dispose();
+            bigFont.Dispose();
+            measureFont.Dispose();
+            fittedFont?.Dispose();
+            centerFmt.Dispose();
+            plusBrush.Dispose();
+            minusBrush.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
 // ───────────────────────────── Главное окно ─────────────────────────────
 
 public class MainForm : Form, IMessageFilter
@@ -2065,6 +2519,7 @@ public class MainForm : Form, IMessageFilter
     readonly FancyButton syncBtn = new() { Text = "Синхронизировать", Primary = true };
     readonly FancyButton accountBtn = new() { Text = "Сменить аккаунт" };
     readonly FancyButton resetBtn = new() { Text = "Сброс истории" };
+    readonly FancyButton afkBtn = new() { Text = "AFK-оверлей" };
     readonly FancyButton settingsBtn = new() { Text = "Параметры" };
     readonly FancyButton stratzBtn = new() { Text = "Stratz" };
     readonly FancyButton dotabuffBtn = new() { Text = "Dotabuff" };
@@ -2081,6 +2536,12 @@ public class MainForm : Form, IMessageFilter
     readonly StatTile tileGpm = new() { Title = "СРЕДНИЙ GPM" };
     readonly StatTile tileXpm = new() { Title = "СРЕДНИЙ XPM" };
     int viewIndex; // 0: История матчей, 1: Статистика игр
+
+    // Секрет: ↑ ↑ ↓ ↓ ← → ← → B A. В интерфейсе никак не объявляется.
+    readonly Keys[] konami = { Keys.Up, Keys.Up, Keys.Down, Keys.Down, Keys.Left, Keys.Right, Keys.Left, Keys.Right, Keys.B, Keys.A };
+    int konamiPos;
+    readonly EggOverlay egg = new();
+    readonly WinTimer idleTimer = new() { Interval = 200 };
 
     // Обновления через Velopack (GitHub Releases). Публичный репозиторий с релизами.
     const string RepoUrl = "https://github.com/cxrsvd/Dota-2-stats";
@@ -2200,14 +2661,19 @@ public class MainForm : Form, IMessageFilter
         }
 
         BuildLayout();
+        Controls.Add(egg);
+        egg.Bounds = ClientRectangle;
+        egg.BringToFront();
+        Resize += (_, _) => egg.Bounds = ClientRectangle;
         ConfigureGrid();
         InitAccent();
         autoToggle.SetCheckedSilently(settings.AutoSync);
         UpdateAccountInfo();
+        ApplyAfkSettings();
 
         Application.AddMessageFilter(this);
         FormClosed += (_, _) => Application.RemoveMessageFilter(this);
-        Deactivate += (_, _) => CloseMenu();
+        Deactivate += (_, _) => { CloseMenu(); if (egg.CurrentMode == EggOverlay.Mode.Idle) egg.StopIdle(); };
         menuBtn.Click += (_, _) => ToggleMenu();
         viewMenu.ItemChosen += SetView;
         updateBtn.Click += (_, _) => ApplyUpdate();
@@ -2228,6 +2694,7 @@ public class MainForm : Form, IMessageFilter
         syncBtn.Click += async (_, _) => await SyncAsync(true);
         accountBtn.Click += (_, _) => ManageAccounts();
         resetBtn.Click += (_, _) => ResetHistory();
+        afkBtn.Click += (_, _) => ConfigureAfk();
         settingsBtn.Click += (_, _) => ToggleSettings();
         settingsTimer.Tick += (_, _) => StepSettings();
         autoToggle.CheckedChanged += (_, _) =>
@@ -2246,6 +2713,9 @@ public class MainForm : Form, IMessageFilter
 
         watcher.Tick += (_, _) => { _ = WatchDotaAsync(); };
         watcher.Start();
+
+        idleTimer.Tick += (_, _) => CheckIdle();
+        idleTimer.Start();
 
         statsTimer.Tick += (_, _) =>
         {
@@ -2351,6 +2821,63 @@ public class MainForm : Form, IMessageFilter
     void ToggleMaximize() =>
         WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
 
+    /// Окно в фокусе и пользователь ничего не трогает — гасим его и показываем ник.
+    void CheckIdle()
+    {
+        if (egg.CurrentMode == EggOverlay.Mode.Konami) return;
+        if (!settings.AfkEnabled)
+        {
+            if (egg.CurrentMode == EggOverlay.Mode.Idle) egg.StopIdle();
+            return;
+        }
+        bool foreground = Native.GetForegroundWindow() == Handle;
+        if (foreground && Native.IdleMs() >= settings.AfkDelaySec * 1000L)
+            egg.PlayIdle(personaLabel.Text);
+        else if (egg.CurrentMode == EggOverlay.Mode.Idle)
+            egg.StopIdle();
+    }
+
+    /// Переносим настройки AFK в оверлей и пересчитываем дождь по текущему аккаунту.
+    void ApplyAfkSettings()
+    {
+        egg.ShowHeroes = settings.AfkHeroes;
+        egg.ShowNickname = settings.AfkNickname;
+        if (!settings.AfkEnabled && egg.CurrentMode == EggOverlay.Mode.Idle) egg.StopIdle();
+        UpdateMood();
+    }
+
+    void ConfigureAfk()
+    {
+        var updated = Dialogs.ConfigureAfk(this, settings);
+        if (updated == null) return;
+        settings.AfkEnabled = updated.AfkEnabled;
+        settings.AfkDelaySec = updated.AfkDelaySec;
+        settings.AfkHeroes = updated.AfkHeroes;
+        settings.AfkNickname = updated.AfkNickname;
+        settings.AfkWinrate = updated.AfkWinrate;
+        SaveAll();
+        ApplyAfkSettings();
+        SetStatus(settings.AfkEnabled
+            ? $"AFK-оверлей: через {settings.AfkDelaySec} сек"
+            : "AFK-оверлей выключен");
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == konami[konamiPos])
+        {
+            konamiPos++;
+            if (konamiPos == konami.Length)
+            {
+                konamiPos = 0;
+                egg.Play();
+            }
+            return true;
+        }
+        konamiPos = keyData == konami[0] ? 1 : 0;
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
     protected override void WndProc(ref Message m)
     {
         const int WM_NCCALCSIZE = 0x0083;
@@ -2419,17 +2946,19 @@ public class MainForm : Form, IMessageFilter
         settingsBtn.Location = new Point(20, 300);
         settingsBtn.Size = new Size(280, 36);
 
-        // Выпадающая вниз панель параметров: автосинхронизация, смена аккаунта, сброс истории, акцентный цвет
+        // Выпадающая вниз панель параметров: автосинхронизация, AFK-оверлей,
+        // смена аккаунта, сброс истории, акцентный цвет. Высота не растёт,
+        // чтобы при минимальном окне панель не заходила на подпись версии.
         settingsPanel.Location = new Point(20, 344);
         settingsPanel.Width = 280;
-        var toggleCard = new RoundedPanel { Location = new Point(0, 4), Size = new Size(280, 46) };
+        var toggleCard = new RoundedPanel { Location = new Point(0, 2), Size = new Size(280, 42) };
         var toggleTitle = new Label
         {
             Text = "Автосинхронизация",
             Font = new Font("Segoe UI Semibold", 9.5F),
             ForeColor = Theme.Text,
             AutoSize = false, Width = 190, Height = 20,
-            Location = new Point(14, 5)
+            Location = new Point(14, 4)
         };
         var toggleSub = new Label
         {
@@ -2437,21 +2966,22 @@ public class MainForm : Form, IMessageFilter
             Font = new Font("Segoe UI", 8F),
             ForeColor = Theme.Muted,
             AutoSize = false, Width = 190, Height = 16,
-            Location = new Point(14, 25)
+            Location = new Point(14, 22)
         };
-        autoToggle.Location = new Point(280 - 14 - autoToggle.Width, (46 - autoToggle.Height) / 2);
+        autoToggle.Location = new Point(280 - 14 - autoToggle.Width, (42 - autoToggle.Height) / 2);
         toggleCard.Controls.AddRange(new Control[] { toggleTitle, toggleSub, autoToggle });
-        accountBtn.SetBounds(0, 58, 280, 36);
-        resetBtn.SetBounds(0, 100, 280, 36);
+        afkBtn.SetBounds(0, 48, 280, 32);
+        accountBtn.SetBounds(0, 84, 280, 32);
+        resetBtn.SetBounds(0, 120, 280, 32);
         var accentTitle = new Label
         {
             Text = "АКЦЕНТНЫЙ ЦВЕТ",
             Font = new Font("Segoe UI Semibold", 8F),
             ForeColor = Theme.Muted,
             AutoSize = true,
-            Location = new Point(2, 146)
+            Location = new Point(2, 154)
         };
-        settingsPanel.Controls.AddRange(new Control[] { toggleCard, accountBtn, resetBtn, accentTitle });
+        settingsPanel.Controls.AddRange(new Control[] { toggleCard, afkBtn, accountBtn, resetBtn, accentTitle });
         for (int i = 0; i <= AccentPresets.Length; i++)
         {
             bool custom = i == AccentPresets.Length;
@@ -2459,7 +2989,7 @@ public class MainForm : Form, IMessageFilter
             {
                 Custom = custom,
                 Swatch = custom ? Theme.Accent : AccentPresets[i],
-                Location = new Point(i * 41, 166)
+                Location = new Point(i * 41, 170)
             };
             sw.Click += (_, _) => OnSwatchClick(sw);
             swatches.Add(sw);
@@ -2468,7 +2998,7 @@ public class MainForm : Form, IMessageFilter
 
         var footer = new Label
         {
-            Text = "gl hf  ·  v2.4.5",
+            Text = "gl hf  ·  v2.4.6",
             Dock = DockStyle.Bottom,
             Height = 36,
             TextAlign = ContentAlignment.MiddleCenter,
@@ -3260,9 +3790,36 @@ public class MainForm : Form, IMessageFilter
     static string FmtDuration(int s) =>
         s <= 0 ? "—" : s >= 3600 ? $"{s / 3600}:{s % 3600 / 60:00}:{s % 60:00}" : $"{s / 60}:{s % 60:00}";
 
+    /// Настроить дождь по последним 20 играм: перекос +/- и размеры чисел.
+    void UpdateMood()
+    {
+        var last = account.Matches
+            .OrderByDescending(x => x.StartUtc).ThenByDescending(x => x.MatchId)
+            .Take(20).ToList();
+        if (settings.AfkWinrate)
+        {
+            int wins = last.Count(m => m.Won);
+            // Доля "+" равна доле побед: 8/20 → 40% зелёных, 12/20 → 60% красных.
+            // Каждая игра меняет перекос на 5%, каждые 5 игр — заметный шаг.
+            float bias = last.Count == 0 ? 0.5f : (float)wins / last.Count;
+            egg.SetMood(bias, last.Select(m => m.RankChange));
+        }
+        else
+        {
+            // Нейтральный дождь: случайные +/-25, без привязки к результатам.
+            egg.SetMood(0.5f, Array.Empty<int>());
+        }
+
+        // Иконки падают с героями, на которых пользователь реально играл в последних матчах.
+        egg.SetHeroes(settings.AfkHeroes
+            ? last.Select(m => m.HeroId).Where(id => id != 0)
+            : Array.Empty<int>());
+    }
+
     void Rebind()
     {
         Recalc();
+        UpdateMood();
         int keepFirst = grid.FirstRow;
         grid.Rows.Clear();
         foreach (var m in account.Matches.OrderByDescending(x => x.StartUtc).ThenByDescending(x => x.MatchId))
@@ -3435,6 +3992,7 @@ public class MainForm : Form, IMessageFilter
             accountSubLabel.Text = "нажмите «Синхронизировать»";
         }
         SetDotaState(dotaState);
+        egg.SetNickname(personaLabel.Text);
     }
 
     async Task LoadProfileAsync()
