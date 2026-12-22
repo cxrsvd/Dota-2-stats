@@ -44,6 +44,8 @@ public class Settings
     public bool AfkHeroes { get; set; } = true;
     public bool AfkNickname { get; set; } = true;
     public bool AfkWinrate { get; set; } = true;
+    /// Скрытые колонки таблицы истории (ключи из HistoryColumns).
+    public List<string> HiddenColumns { get; set; } = new();
     public string Username { get; set; } = "";
     public string PersonaName { get; set; } = "";
     public string TokenEnc { get; set; } = "";
@@ -226,7 +228,7 @@ static class Net
     static HttpClient Create()
     {
         var c = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-        c.DefaultRequestHeaders.UserAgent.ParseAdd("DotaMmrTracker/2.4.7");
+        c.DefaultRequestHeaders.UserAgent.ParseAdd("DotaMmrTracker/2.5.0");
         return c;
     }
 }
@@ -582,6 +584,24 @@ static class Gfx
 }
 
 // ───────────────────────────── Таблица и тёмный скроллбар ─────────────────────────────
+
+/// Колонки таблицы истории: ключ сохраняется в настройках, индексы фиксированы.
+static class HistoryColumns
+{
+    public readonly record struct Col(string Key, string Label, string Header, int Weight);
+
+    public static readonly Col[] All =
+    {
+        new("time",   "Время матча",   "  ВРЕМЯ", 95),
+        new("hero",   "Герой",         "ГЕРОЙ", 215),
+        new("res",    "Итог",          "ИТОГ", 125),
+        new("kda",    "K / D / A",     "K / D / A", 105),
+        new("dur",    "Время игры",    "ВРЕМЯ ИГРЫ", 90),
+        new("gpm",    "GPM / XPM",     "GPM / XPM", 105),
+        new("rating", "Рейтинг",       "РЕЙТИНГ", 75),
+        new("delta",  "Изменение MMR", "", 65)
+    };
+}
 
 public class DarkScrollableGrid : DataGridView
 {
@@ -2111,6 +2131,56 @@ static class Dialogs
             AfkWinrate = winrate.Checked
         };
     }
+
+    /// Видимость колонок таблицы истории. null — отмена, иначе список скрытых ключей.
+    public static List<string>? ConfigureColumns(IWin32Window owner, IEnumerable<string> hidden)
+    {
+        var hiddenSet = new HashSet<string>(hidden);
+        using var f = MakeForm("Колонки таблицы", 490);
+        f.Controls.Add(new Label
+        {
+            Left = 16, Top = 12, Width = 388, Height = 28,
+            ForeColor = Theme.Muted,
+            Text = "Отключите колонки, которые не хотите видеть в истории матчей."
+        });
+
+        var toggles = new List<(string Key, ToggleSwitch Sw)>();
+        int top = 48;
+        foreach (var c in HistoryColumns.All)
+        {
+            var sw = ToggleCard(f, top, c.Label, !hiddenSet.Contains(c.Key));
+            toggles.Add((c.Key, sw));
+            top += 48;
+        }
+
+        var warn = new Label
+        {
+            Left = 16, Top = 442, Width = 194, Height = 34,
+            ForeColor = Theme.Warn, Visible = false,
+            Text = "Оставьте хотя бы одну колонку"
+        };
+        var ok = new FancyButton { Text = "Сохранить", Left = 216, Top = 442, Width = 100, Height = 34, Primary = true };
+        var cancel = new FancyButton { Text = "Отмена", Left = 324, Top = 442, Width = 80, Height = 34, DialogResult = DialogResult.Cancel };
+        f.Controls.AddRange(new Control[] { warn, ok, cancel });
+        f.AcceptButton = ok; f.CancelButton = cancel;
+
+        void Validate()
+        {
+            bool any = toggles.Any(x => x.Sw.Checked);
+            warn.Visible = !any;
+            ok.Enabled = any;
+        }
+        foreach (var (_, sw) in toggles) sw.CheckedChanged += (_, _) => Validate();
+        Validate();
+
+        ok.Click += (_, _) =>
+        {
+            f.DialogResult = DialogResult.OK;
+            f.Close();
+        };
+        if (f.ShowDialog(owner) != DialogResult.OK) return null;
+        return toggles.Where(x => !x.Sw.Checked).Select(x => x.Key).ToList();
+    }
 }
 
 // ───────────────────────────── Вход в Steam: QR или логин/пароль ─────────────────────────────
@@ -2735,7 +2805,7 @@ public class MainForm : Form, IMessageFilter
     /// Отдельное диалоговое окно параметров в две колонки: действия слева, оформление справа.
     void ConfigureSettings()
     {
-        using var f = Dialogs.MakeForm("Параметры", 300, 520);
+        using var f = Dialogs.MakeForm("Параметры", 344, 520);
 
         void Kicker(string text, int left) => f.Controls.Add(new Label
         {
@@ -2774,11 +2844,13 @@ public class MainForm : Form, IMessageFilter
         accounts.Click += (_, _) => ManageAccounts(f);
         var reset = new FancyButton { Text = "Сброс истории", Bounds = new Rectangle(16, 174, 236, 36) };
         reset.Click += (_, _) => ResetHistory(f);
-        f.Controls.AddRange(new Control[] { afk, accounts, reset });
+        var columns = new FancyButton { Text = "Колонки таблицы", Bounds = new Rectangle(16, 218, 236, 36) };
+        columns.Click += (_, _) => ConfigureColumns(f);
+        f.Controls.AddRange(new Control[] { afk, accounts, reset, columns });
 
         // Правая колонка: оформление
         Kicker("ОФОРМЛЕНИЕ", 268);
-        var colorCard = new RoundedPanel { Bounds = new Rectangle(268, 34, 236, 176), Radius = 10 };
+        var colorCard = new RoundedPanel { Bounds = new Rectangle(268, 34, 236, 220), Radius = 10 };
         var preview = new RoundedPanel { Bounds = new Rectangle(14, 12, 208, 52), Radius = 8, BackColor = Theme.Accent };
         var accentTitle = new Label
         {
@@ -2837,9 +2909,9 @@ public class MainForm : Form, IMessageFilter
         }
         SelectSwatch(Theme.Accent);
 
-        var vline = new Panel { Bounds = new Rectangle(260, 14, 1, 196), BackColor = Theme.Border };
-        var divider = new Panel { Bounds = new Rectangle(16, 236, 488, 1), BackColor = Theme.Border };
-        var done = new FancyButton { Text = "Готово", Left = 420, Top = 252, Width = 84, Height = 34, Primary = true, DialogResult = DialogResult.OK };
+        var vline = new Panel { Bounds = new Rectangle(260, 14, 1, 240), BackColor = Theme.Border };
+        var divider = new Panel { Bounds = new Rectangle(16, 280, 488, 1), BackColor = Theme.Border };
+        var done = new FancyButton { Text = "Готово", Left = 420, Top = 296, Width = 84, Height = 34, Primary = true, DialogResult = DialogResult.OK };
         f.Controls.AddRange(new Control[] { vline, divider, done });
         f.AcceptButton = done; f.CancelButton = done;
         f.ShowDialog(this);
@@ -2918,6 +2990,16 @@ public class MainForm : Form, IMessageFilter
         SetStatus(settings.AfkEnabled
             ? $"AFK-оверлей: через {settings.AfkDelaySec} сек"
             : "AFK-оверлей выключен");
+    }
+
+    void ConfigureColumns(IWin32Window? owner = null)
+    {
+        var hidden = Dialogs.ConfigureColumns(owner ?? this, settings.HiddenColumns);
+        if (hidden == null) return;
+        settings.HiddenColumns = hidden;
+        SaveAll();
+        ApplyColumnVisibility();
+        SetStatus("Колонки таблицы обновлены");
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -3006,7 +3088,7 @@ public class MainForm : Form, IMessageFilter
 
         var footer = new Label
         {
-            Text = "gl hf  ·  v2.4.7",
+            Text = "gl hf  ·  v2.5.0",
             Dock = DockStyle.Bottom,
             Height = 36,
             TextAlign = ContentAlignment.MiddleCenter,
@@ -3144,18 +3226,22 @@ public class MainForm : Form, IMessageFilter
         grid.AlternatingRowsDefaultCellStyle.SelectionBackColor = Color.FromArgb(68, 24, 28);
         grid.RowTemplate.Height = 46;
 
-        foreach (var (name, header, weight) in new[]
+        foreach (var c in HistoryColumns.All)
         {
-            ("time", "  ВРЕМЯ", 95), ("hero", "ГЕРОЙ", 215), ("res", "ИТОГ", 125),
-            ("kda", "K / D / A", 105), ("dur", "ВРЕМЯ ИГРЫ", 90), ("gpm", "GPM / XPM", 105),
-            ("rating", "РЕЙТИНГ", 75), ("delta", "", 65)
-        })
-        {
-            int i = grid.Columns.Add(name, header);
-            grid.Columns[i].FillWeight = weight;
+            int i = grid.Columns.Add(c.Key, c.Header);
+            grid.Columns[i].FillWeight = c.Weight;
             grid.Columns[i].SortMode = DataGridViewColumnSortMode.NotSortable;
         }
+        ApplyColumnVisibility();
         grid.CellPainting += Grid_CellPainting;
+    }
+
+    /// Скрываем колонки по сохранённым настройкам; индексы колонок при этом не меняются.
+    void ApplyColumnVisibility()
+    {
+        foreach (var c in HistoryColumns.All)
+            if (grid.Columns[c.Key] is { } col) col.Visible = !settings.HiddenColumns.Contains(c.Key);
+        grid.Invalidate();
     }
 
     void Grid_CellPainting(object? sender, DataGridViewCellPaintingEventArgs e)
