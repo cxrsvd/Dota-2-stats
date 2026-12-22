@@ -226,7 +226,7 @@ static class Net
     static HttpClient Create()
     {
         var c = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-        c.DefaultRequestHeaders.UserAgent.ParseAdd("DotaMmrTracker/2.4.6");
+        c.DefaultRequestHeaders.UserAgent.ParseAdd("DotaMmrTracker/2.4.7");
         return c;
     }
 }
@@ -1831,14 +1831,14 @@ public class HueBar : Control
 
 static class Dialogs
 {
-    static Form MakeForm(string title, int height)
+    public static Form MakeForm(string title, int height, int width = 420)
     {
         var f = new Form
         {
             Text = title,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterParent,
-            ClientSize = new Size(420, height),
+            ClientSize = new Size(width, height),
             MaximizeBox = false,
             MinimizeBox = false,
             ShowInTaskbar = false,
@@ -2022,15 +2022,22 @@ static class Dialogs
         return result;
     }
 
-    /// Карточка с одним переключателем, без мелких пояснений.
-    static ToggleSwitch ToggleCard(Form f, int top, string title, bool value)
+    /// Карточка с одним переключателем и необязательной пояснительной строкой.
+    public static ToggleSwitch ToggleCard(Form f, int top, string title, bool value, string? sub = null)
     {
         var card = new RoundedPanel { Bounds = new Rectangle(16, top, 388, 42), Radius = 10 };
         card.Controls.Add(new Label
         {
             Text = title, Font = new Font("Segoe UI Semibold", 9.5F), ForeColor = Theme.Text,
-            AutoSize = false, Width = 288, Height = 20, Location = new Point(14, 11)
+            AutoSize = false, Width = 288, Height = sub == null ? 20 : 18,
+            Location = new Point(14, sub == null ? 11 : 4)
         });
+        if (sub != null)
+            card.Controls.Add(new Label
+            {
+                Text = sub, Font = new Font("Segoe UI", 8F), ForeColor = Theme.Muted,
+                AutoSize = false, Width = 288, Height = 15, Location = new Point(14, 22)
+            });
         var sw = new ToggleSwitch();
         sw.Location = new Point(388 - 14 - sw.Width, (42 - sw.Height) / 2);
         sw.SetCheckedSilently(value);
@@ -2387,15 +2394,16 @@ public sealed class EggOverlay : Control
         return fittedFont;
     }
 
-    void DrawCenter(Graphics g, Font font, string text, float alpha, float scale, bool solidBack = false)
+    void DrawCenter(Graphics g, Font font, string text, float alpha, float scale, bool drawBack = true)
     {
-        // Плашка под ником непрозрачная, чтобы дождь не просвечивал сквозь текст.
-        using var shade = new SolidBrush(solidBack
-            ? Color.FromArgb((int)(255 * alpha), Theme.Bg.R, Theme.Bg.G, Theme.Bg.B)
-            : Color.FromArgb((int)(80 * alpha), 0, 0, 0));
+        // Полупрозрачная плашка под фразой пасхалки (не под ником в AFK).
+        if (drawBack)
+        {
+            using var shade = new SolidBrush(Color.FromArgb((int)(80 * alpha), 0, 0, 0));
+            var backRect = new RectangleF(Width / 2f - 300, Height / 2f - 72, 600, 108);
+            using (var path = Gfx.Round(backRect, 18f)) g.FillPath(shade, path);
+        }
         using var white = new SolidBrush(Color.FromArgb((int)(245 * alpha), 255, 255, 255));
-        var backRect = new RectangleF(Width / 2f - 300, Height / 2f - 72, 600, 108);
-        using (var path = Gfx.Round(backRect, 18f)) g.FillPath(shade, path);
         var st = g.Save();
         g.TranslateTransform(Width / 2f, Height / 2f - 18);
         g.ScaleTransform(scale, scale);
@@ -2460,7 +2468,7 @@ public sealed class EggOverlay : Control
         {
             if (alpha > 0f && ShowNickname)
             {
-                DrawCenter(g, FitFont(g, nickname), nickname, alpha, 1f, solidBack: true);
+                DrawCenter(g, FitFont(g, nickname), nickname, alpha, 1f, drawBack: false);
             }
         }
         else
@@ -2515,17 +2523,10 @@ public class MainForm : Form, IMessageFilter
     readonly Label personaLabel = new() { Font = new Font("Segoe UI Semibold", 10.5F), ForeColor = Theme.Text, AutoSize = false, AutoEllipsis = true, Width = 202, Height = 20 };
     readonly Label accountSubLabel = new() { Font = new Font("Segoe UI", 8.5F), ForeColor = Theme.Muted, AutoSize = false, AutoEllipsis = true, Width = 202, Height = 18 };
     readonly StatusPill dotaLabel = new() { Width = 280, Height = 34 };
-    readonly ToggleSwitch autoToggle = new();
     readonly FancyButton syncBtn = new() { Text = "Синхронизировать", Primary = true };
-    readonly FancyButton accountBtn = new() { Text = "Сменить аккаунт" };
-    readonly FancyButton resetBtn = new() { Text = "Сброс истории" };
-    readonly FancyButton afkBtn = new() { Text = "AFK-оверлей" };
     readonly FancyButton settingsBtn = new() { Text = "Параметры" };
     readonly FancyButton stratzBtn = new() { Text = "Stratz" };
     readonly FancyButton dotabuffBtn = new() { Text = "Dotabuff" };
-    readonly Panel settingsPanel = new() { BackColor = Theme.Side, Height = 0, Visible = false };
-    readonly List<ColorSwatch> swatches = new();
-    readonly WinTimer settingsTimer = new() { Interval = 15 };
     readonly MenuButton menuBtn = new();
     readonly ViewMenu viewMenu = new("История матчей", "Статистика игр");
     readonly Label titleLbl = new() { Text = "История матчей", Font = new Font("Segoe UI", 22F, FontStyle.Bold), ForeColor = Theme.Text, AutoSize = true, Location = new Point(54, 0) };
@@ -2551,8 +2552,6 @@ public class MainForm : Form, IMessageFilter
     readonly FancyButton updateBtn = new() { Primary = true, Text = "Обновить" };
     readonly Panel updateHost = new() { Dock = DockStyle.Right, Width = 220, Padding = new Padding(0, 5, 0, 5), BackColor = Theme.Bg, Visible = false };
     readonly WinTimer updateTimer = new() { Interval = 6 * 60 * 60 * 1000 };
-    bool settingsOpen;
-    const int SettingsFullHeight = 200;
     static readonly Color[] AccentPresets =
     {
         Color.FromArgb(214, 40, 40),   // красный (по умолчанию)
@@ -2667,7 +2666,6 @@ public class MainForm : Form, IMessageFilter
         Resize += (_, _) => egg.Bounds = ClientRectangle;
         ConfigureGrid();
         InitAccent();
-        autoToggle.SetCheckedSilently(settings.AutoSync);
         UpdateAccountInfo();
         ApplyAfkSettings();
 
@@ -2692,17 +2690,7 @@ public class MainForm : Form, IMessageFilter
                 : CaptionButton.Kind.Maximize;
 
         syncBtn.Click += async (_, _) => await SyncAsync(true);
-        accountBtn.Click += (_, _) => ManageAccounts();
-        resetBtn.Click += (_, _) => ResetHistory();
-        afkBtn.Click += (_, _) => ConfigureAfk();
-        settingsBtn.Click += (_, _) => ToggleSettings();
-        settingsTimer.Tick += (_, _) => StepSettings();
-        autoToggle.CheckedChanged += (_, _) =>
-        {
-            settings.AutoSync = autoToggle.Checked;
-            SaveAll();
-            SetStatus(autoToggle.Checked ? "Автосинхронизация включена" : "Автосинхронизация выключена");
-        };
+        settingsBtn.Click += (_, _) => ConfigureSettings();
 
         cardPeriod.Cursor = Cursors.Hand;
         cardPeriod.Click += (_, _) =>
@@ -2744,25 +2732,117 @@ public class MainForm : Form, IMessageFilter
 
     // ── Параметры и акцентный цвет ──
 
-    void ToggleSettings()
+    /// Отдельное диалоговое окно параметров в две колонки: действия слева, оформление справа.
+    void ConfigureSettings()
     {
-        settingsOpen = !settingsOpen;
-        settingsTimer.Start();
-    }
+        using var f = Dialogs.MakeForm("Параметры", 300, 520);
 
-    void StepSettings()
-    {
-        int target = settingsOpen ? SettingsFullHeight : 0;
-        int h = settingsPanel.Height;
-        int step = Math.Max(8, Math.Abs(target - h) / 4);
-        h = h < target ? Math.Min(target, h + step) : Math.Max(target, h - step);
-        if (h > 0) settingsPanel.Visible = true;
-        settingsPanel.Height = h;
-        if (h == target)
+        void Kicker(string text, int left) => f.Controls.Add(new Label
         {
-            settingsPanel.Visible = h > 0;
-            settingsTimer.Stop();
+            Text = text, Font = new Font("Segoe UI Semibold", 8F),
+            ForeColor = Theme.Muted, AutoSize = true,
+            Location = new Point(left, 14)
+        });
+
+        // Левая колонка: переключатель и действия
+        Kicker("ПАРАМЕТРЫ", 16);
+        var autoCard = new RoundedPanel { Bounds = new Rectangle(16, 34, 236, 42), Radius = 10 };
+        autoCard.Controls.Add(new Label
+        {
+            Text = "Автосинхронизация", Font = new Font("Segoe UI Semibold", 9.5F), ForeColor = Theme.Text,
+            AutoSize = false, Width = 150, Height = 18, Location = new Point(14, 4)
+        });
+        autoCard.Controls.Add(new Label
+        {
+            Text = "после закрытия Dota", Font = new Font("Segoe UI", 8F), ForeColor = Theme.Muted,
+            AutoSize = false, Width = 150, Height = 15, Location = new Point(14, 22)
+        });
+        var auto = new ToggleSwitch { Location = new Point(236 - 14 - 54, 7) };
+        auto.SetCheckedSilently(settings.AutoSync);
+        autoCard.Controls.Add(auto);
+        auto.CheckedChanged += (_, _) =>
+        {
+            settings.AutoSync = auto.Checked;
+            SaveAll();
+            SetStatus(auto.Checked ? "Автосинхронизация включена" : "Автосинхронизация выключена");
+        };
+        f.Controls.Add(autoCard);
+
+        var afk = new FancyButton { Text = "AFK-оверлей", Bounds = new Rectangle(16, 86, 236, 36) };
+        afk.Click += (_, _) => ConfigureAfk(f);
+        var accounts = new FancyButton { Text = "Сменить аккаунт", Bounds = new Rectangle(16, 130, 236, 36) };
+        accounts.Click += (_, _) => ManageAccounts(f);
+        var reset = new FancyButton { Text = "Сброс истории", Bounds = new Rectangle(16, 174, 236, 36) };
+        reset.Click += (_, _) => ResetHistory(f);
+        f.Controls.AddRange(new Control[] { afk, accounts, reset });
+
+        // Правая колонка: оформление
+        Kicker("ОФОРМЛЕНИЕ", 268);
+        var colorCard = new RoundedPanel { Bounds = new Rectangle(268, 34, 236, 176), Radius = 10 };
+        var preview = new RoundedPanel { Bounds = new Rectangle(14, 12, 208, 52), Radius = 8, BackColor = Theme.Accent };
+        var accentTitle = new Label
+        {
+            Text = "АКЦЕНТНЫЙ ЦВЕТ", Font = new Font("Segoe UI Semibold", 8F), ForeColor = Theme.Muted,
+            AutoSize = true, Location = new Point(14, 76)
+        };
+        var hexLabel = new Label
+        {
+            Font = new Font("Segoe UI", 8F), ForeColor = Theme.Muted,
+            AutoSize = false, Width = 88, Height = 16, TextAlign = ContentAlignment.MiddleRight,
+            Location = new Point(134, 75)
+        };
+        colorCard.Controls.AddRange(new Control[] { preview, accentTitle, hexLabel });
+
+        var swatches = new List<ColorSwatch>();
+        for (int i = 0; i <= AccentPresets.Length; i++)
+        {
+            bool custom = i == AccentPresets.Length;
+            var sw = new ColorSwatch
+            {
+                Custom = custom,
+                Swatch = custom ? Theme.Accent : AccentPresets[i],
+                Size = new Size(34, 34),
+                Location = new Point(14 + (i % 4) * 44, 100 + (i / 4) * 38)
+            };
+            sw.Click += (_, _) =>
+            {
+                Color c = sw.Swatch;
+                if (sw.Custom)
+                {
+                    var picked = Dialogs.PickColor(f, Theme.Accent);
+                    if (picked == null) return;
+                    c = picked.Value;
+                }
+                ApplyAccent(c, true);
+                SelectSwatch(c);
+            };
+            swatches.Add(sw);
+            colorCard.Controls.Add(sw);
         }
+        f.Controls.Add(colorCard);
+
+        void SelectSwatch(Color c)
+        {
+            bool matched = false;
+            foreach (var sw in swatches.Where(x => !x.Custom))
+            {
+                sw.Selected = sw.Swatch.ToArgb() == c.ToArgb();
+                matched |= sw.Selected;
+            }
+            var custom = swatches.First(x => x.Custom);
+            custom.Selected = !matched;
+            if (!matched) custom.Swatch = c;
+            preview.BackColor = c;
+            hexLabel.Text = ColorTranslator.ToHtml(c).ToUpperInvariant();
+        }
+        SelectSwatch(Theme.Accent);
+
+        var vline = new Panel { Bounds = new Rectangle(260, 14, 1, 196), BackColor = Theme.Border };
+        var divider = new Panel { Bounds = new Rectangle(16, 236, 488, 1), BackColor = Theme.Border };
+        var done = new FancyButton { Text = "Готово", Left = 420, Top = 252, Width = 84, Height = 34, Primary = true, DialogResult = DialogResult.OK };
+        f.Controls.AddRange(new Control[] { vline, divider, done });
+        f.AcceptButton = done; f.CancelButton = done;
+        f.ShowDialog(this);
     }
 
     void InitAccent()
@@ -2775,34 +2855,12 @@ public class MainForm : Form, IMessageFilter
         ApplyAccent(c, false);
     }
 
-    void OnSwatchClick(ColorSwatch sw)
-    {
-        Color c = sw.Swatch;
-        if (sw.Custom)
-        {
-            var picked = Dialogs.PickColor(this, Theme.Accent);
-            if (picked == null) return;
-            c = picked.Value;
-        }
-        ApplyAccent(c, true);
-    }
-
     void ApplyAccent(Color c, bool save)
     {
         c = Color.FromArgb(c.R, c.G, c.B);
         Theme.SetAccent(c);
         foreach (var card in new[] { cardRating, cardLast, cardPeriod, cardWin }) card.AccentColor = c;
         appKickerLabel.ForeColor = c;
-
-        bool matched = false;
-        foreach (var sw in swatches.Where(x => !x.Custom))
-        {
-            sw.Selected = sw.Swatch.ToArgb() == c.ToArgb();
-            matched |= sw.Selected;
-        }
-        var custom = swatches.First(x => x.Custom);
-        custom.Selected = !matched;
-        if (!matched) custom.Swatch = c;
 
         if (save)
         {
@@ -2846,9 +2904,9 @@ public class MainForm : Form, IMessageFilter
         UpdateMood();
     }
 
-    void ConfigureAfk()
+    void ConfigureAfk(IWin32Window? owner = null)
     {
-        var updated = Dialogs.ConfigureAfk(this, settings);
+        var updated = Dialogs.ConfigureAfk(owner ?? this, settings);
         if (updated == null) return;
         settings.AfkEnabled = updated.AfkEnabled;
         settings.AfkDelaySec = updated.AfkDelaySec;
@@ -2946,59 +3004,9 @@ public class MainForm : Form, IMessageFilter
         settingsBtn.Location = new Point(20, 300);
         settingsBtn.Size = new Size(280, 36);
 
-        // Выпадающая вниз панель параметров: автосинхронизация, AFK-оверлей,
-        // смена аккаунта, сброс истории, акцентный цвет. Высота не растёт,
-        // чтобы при минимальном окне панель не заходила на подпись версии.
-        settingsPanel.Location = new Point(20, 344);
-        settingsPanel.Width = 280;
-        var toggleCard = new RoundedPanel { Location = new Point(0, 2), Size = new Size(280, 42) };
-        var toggleTitle = new Label
-        {
-            Text = "Автосинхронизация",
-            Font = new Font("Segoe UI Semibold", 9.5F),
-            ForeColor = Theme.Text,
-            AutoSize = false, Width = 190, Height = 20,
-            Location = new Point(14, 4)
-        };
-        var toggleSub = new Label
-        {
-            Text = "после закрытия Dota",
-            Font = new Font("Segoe UI", 8F),
-            ForeColor = Theme.Muted,
-            AutoSize = false, Width = 190, Height = 16,
-            Location = new Point(14, 22)
-        };
-        autoToggle.Location = new Point(280 - 14 - autoToggle.Width, (42 - autoToggle.Height) / 2);
-        toggleCard.Controls.AddRange(new Control[] { toggleTitle, toggleSub, autoToggle });
-        afkBtn.SetBounds(0, 48, 280, 32);
-        accountBtn.SetBounds(0, 84, 280, 32);
-        resetBtn.SetBounds(0, 120, 280, 32);
-        var accentTitle = new Label
-        {
-            Text = "АКЦЕНТНЫЙ ЦВЕТ",
-            Font = new Font("Segoe UI Semibold", 8F),
-            ForeColor = Theme.Muted,
-            AutoSize = true,
-            Location = new Point(2, 154)
-        };
-        settingsPanel.Controls.AddRange(new Control[] { toggleCard, afkBtn, accountBtn, resetBtn, accentTitle });
-        for (int i = 0; i <= AccentPresets.Length; i++)
-        {
-            bool custom = i == AccentPresets.Length;
-            var sw = new ColorSwatch
-            {
-                Custom = custom,
-                Swatch = custom ? Theme.Accent : AccentPresets[i],
-                Location = new Point(i * 41, 170)
-            };
-            sw.Click += (_, _) => OnSwatchClick(sw);
-            swatches.Add(sw);
-            settingsPanel.Controls.Add(sw);
-        }
-
         var footer = new Label
         {
-            Text = "gl hf  ·  v2.4.6",
+            Text = "gl hf  ·  v2.4.7",
             Dock = DockStyle.Bottom,
             Height = 36,
             TextAlign = ContentAlignment.MiddleCenter,
@@ -3009,7 +3017,7 @@ public class MainForm : Form, IMessageFilter
         sideFrame.Controls.AddRange(new Control[]
         {
             appKickerLabel, appTitleLabel, profileCard, dotaLabel, stratzBtn, dotabuffBtn,
-            syncBtn, settingsBtn, settingsPanel, footer
+            syncBtn, settingsBtn, footer
         });
 
         sideFrame.Paint += (_, e) =>
@@ -3265,7 +3273,7 @@ public class MainForm : Form, IMessageFilter
             {
                 if (r.State == null) continue;
                 bool prev = dotaStates.TryGetValue(r.Id, out var p) && p;
-                if (prev && !r.State.Value && autoToggle.Checked) _ = DelayedSync(r.Id);
+                if (prev && !r.State.Value && settings.AutoSync) _ = DelayedSync(r.Id);
                 dotaStates[r.Id] = r.State.Value;
             }
             dotaState = probe.Any(r => r.State == true) ? true : probe.Any(r => r.State == null) ? null : false;
@@ -3438,12 +3446,12 @@ public class MainForm : Form, IMessageFilter
         }
     }
 
-    void ManageAccounts()
+    void ManageAccounts(IWin32Window? owner = null)
     {
         if (busy) { SetStatus("Дождитесь окончания синхронизации"); return; }
         var list = accounts.Values.OrderBy(a =>
             string.IsNullOrEmpty(a.PersonaName) ? a.Username : a.PersonaName).ToList();
-        var action = Dialogs.ManageAccounts(this, list, account.AccountId);
+        var action = Dialogs.ManageAccounts(owner ?? this, list, account.AccountId);
         if (action.Kind == AccountActionKind.Add) AddAccount();
         else if (action.Kind == AccountActionKind.Switch && action.AccountId != account.AccountId)
             SwitchAccount(action.AccountId);
@@ -3519,7 +3527,7 @@ public class MainForm : Form, IMessageFilter
             }
         }
         busy = true;
-        syncBtn.Enabled = accountBtn.Enabled = false;
+        syncBtn.Enabled = false;
         syncBtn.Text = "Синхронизация…";
         try
         {
@@ -3612,7 +3620,7 @@ public class MainForm : Form, IMessageFilter
             ignorePresenceUntil = DateTime.UtcNow.AddSeconds(30);
             if (dotaState == null) { dotaChecked = false; SetDotaState(null); }
             syncBtn.Text = "Синхронизировать";
-            syncBtn.Enabled = accountBtn.Enabled = true;
+            syncBtn.Enabled = true;
         }
     }
 
@@ -4032,9 +4040,9 @@ public class MainForm : Form, IMessageFilter
         else statusLabel.Text = text;
     }
 
-    void ResetHistory()
+    void ResetHistory(IWin32Window? owner = null)
     {
-        if (MessageBox.Show(this, "Удалить всю сохранённую историю матчей? Действие необратимо.",
+        if (MessageBox.Show(owner ?? this, "Удалить всю сохранённую историю матчей? Действие необратимо.",
             "Сброс", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
         account.Matches.Clear();
         SaveAll();
